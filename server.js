@@ -234,7 +234,8 @@ function validatePrompt(prompt) {
 // ============================================================================
 
 function extractToken(req) {
-  const authHeader = req.headers.authorization || '';
+  const headers = req.headers || {};
+  const authHeader = headers.authorization || headers.Authorization || '';
   if (!authHeader.startsWith('Bearer ')) return null;
   return authHeader.slice(7);
 }

@@ -37,11 +37,19 @@ test('health endpoint returns ok', async () => {
 });
 
 test('generate endpoint returns a structured plan', async () => {
-  const handler = createHandler();
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-generate-'));
+  const handler = createHandler({ userStoreFile: path.join(tempDir, 'users.json') });
+  const registerRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'generate@example.com', password: 'secretpass', name: 'Generate User' }
+  }, registerRes);
+  const { token } = JSON.parse(registerRes.body);
   const req = {
     method: 'POST',
     url: '/api/generate',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
     body: JSON.stringify({ prompt: 'Build a task manager app' })
   };
   const res = createMockResponse();
@@ -56,10 +64,21 @@ test('generate endpoint returns a structured plan', async () => {
 test('projects are persisted and retrievable', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-'));
   const storageFile = path.join(tempDir, 'projects.json');
-  const handler = createHandler({ storageFile });
+  const handler = createHandler({
+    storageFile,
+    userStoreFile: path.join(tempDir, 'users.json')
+  });
+  const registerRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'projects@example.com', password: 'secretpass', name: 'Project User' }
+  }, registerRes);
+  const { token } = JSON.parse(registerRes.body);
   const createReq = {
     method: 'POST',
     url: '/api/projects',
+    headers: { authorization: `Bearer ${token}` },
     body: { title: 'Sample app', prompt: 'Build a landing page', projectType: 'app' }
   };
   const createRes = createMockResponse();
@@ -70,7 +89,7 @@ test('projects are persisted and retrievable', async () => {
   const created = JSON.parse(createRes.body);
   assert.equal(created.project.title, 'Sample app');
 
-  const listReq = { method: 'GET', url: '/api/projects' };
+  const listReq = { method: 'GET', url: '/api/projects', headers: { authorization: `Bearer ${token}` } };
   const listRes = createMockResponse();
   await handler(listReq, listRes);
 
@@ -112,10 +131,21 @@ test('auth register and login flow works', async () => {
 
 test('billing checkout returns invoice data', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-billing-'));
-  const handler = createHandler({ billingStoreFile: path.join(tempDir, 'billing.json') });
+  const handler = createHandler({
+    billingStoreFile: path.join(tempDir, 'billing.json'),
+    userStoreFile: path.join(tempDir, 'users.json')
+  });
+  const registerRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'billing@example.com', password: 'secretpass', name: 'Billing User' }
+  }, registerRes);
+  const { token } = JSON.parse(registerRes.body);
   const req = {
     method: 'POST',
     url: '/api/billing/checkout',
+    headers: { authorization: `Bearer ${token}` },
     body: { planName: 'Basic' }
   };
   const res = createMockResponse();
