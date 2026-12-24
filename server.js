@@ -31,7 +31,11 @@ function loadConfig() {
     bcryptRounds: Number(process.env.BCRYPT_ROUNDS || 10),
     maxPayloadSize: Number(process.env.MAX_PAYLOAD_SIZE || 1048576), // 1MB
     tokenExpiry: process.env.TOKEN_EXPIRY || '24h',
-    corsOrigin: process.env.CORS_ORIGIN || '*'
+    corsOrigin: process.env.CORS_ORIGIN || '*',
+    aiApiKey: process.env.AI_API_KEY || '',
+    aiBaseUrl: process.env.AI_BASE_URL || 'https://api.openai.com/v1',
+    aiModel: process.env.AI_MODEL || 'gpt-4o-mini',
+    aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS || 45000)
   };
 }
 
@@ -46,9 +50,6 @@ const MAX_EMAIL_LENGTH = 255;
 const MAX_PASSWORD_LENGTH = 256;
 const MAX_NAME_LENGTH = 255;
 const MIN_PASSWORD_LENGTH = 8;
-
-const rateLimit = new Map();
-const authRateLimit = new Map();
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -125,34 +126,129 @@ function verifyJWTToken(token) {
   }
 }
 
+function createAIPlanGenerator(aiConfig) {
+  return async function generatePlan(prompt) {
+    if (!aiConfig.aiApiKey) {
+      const error = new Error('AI model is not configured. Set AI_API_KEY on the server.');
+      error.statusCode = 503;
+      throw error;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), aiConfig.aiTimeoutMs);
+
+    try {
+      const response = await fetch(
+        `${aiConfig.aiBaseUrl.replace(/\/+$/, '')}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aiConfig.aiApiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model: aiConfig.aiModel,
+            messages: [
+              {
+                role: 'system',
+                content: 'You are an expert product designer and frontend engineer. Turn the user request into a polished, functional, responsive static web app that can be hosted as static files. Return only a valid JSON object with projectType (string), summary (string), blueprint containing pages, features, and techStack (arrays of strings), and files containing index.html, styles.css, and app.js (all strings). Use accessible semantic HTML and vanilla JavaScript/CSS; do not use external dependencies, remote assets, inline scripts, or placeholder TODOs. index.html must link to styles.css and app.js. Implement the requested interactions in app.js using browser APIs only. Keep the app self-contained and concise.'
+              },
+              { role: 'user', content: prompt }
+            ],
+            response_format: { type: 'json_object' }
+          }),
+          signal: controller.signal
+        }
+      );
+
+      if (!response.ok) {
+        log('warn', 'AI provider returned an error', { status: response.status });
+        const error = new Error('AI provider request failed. Check the server model configuration.');
+        error.statusCode = 502;
+        throw error;
+      }
+
+      const result = await response.json();
+      const content = result.choices?.[0]?.message?.content;
+      let plan;
+      try {
+        plan = JSON.parse(content);
+      } catch {
+        const error = new Error('AI provider returned an invalid plan.');
+        error.statusCode = 502;
+        throw error;
+      }
+
+      const blueprint = plan?.blueprint;
+      const generatedFiles = plan?.files;
+      const validString = value => typeof value === 'string' && value.trim().length > 0;
+      const validStringList = value =>
+        Array.isArray(value) &&
+        value.length > 0 &&
+        value.length <= 20 &&
+        value.every(item => validString(item) && item.length <= 160);
+      if (
+        !validString(plan.projectType) ||
+        !validString(plan.summary) ||
+        plan.summary.length > 2000 ||
+        !blueprint ||
+        !validStringList(blueprint.pages) ||
+        !validStringList(blueprint.features) ||
+        !validStringList(blueprint.techStack) ||
+        !validateGeneratedFiles(generatedFiles)
+      ) {
+        const error = new Error('AI provider returned an incomplete app.');
+        error.statusCode = 502;
+        throw error;
+      }
+
+      return {
+        projectType: plan.projectType.slice(0, 80),
+        summary: plan.summary,
+        blueprint: {
+          pages: blueprint.pages,
+          features: blueprint.features,
+          techStack: blueprint.techStack
+        },
+        files: Object.fromEntries(
+          ['index.html', 'styles.css', 'app.js'].map(filename => [filename, generatedFiles[filename]])
+        )
+      };
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        const timeoutError = new Error('AI provider request timed out.');
+        timeoutError.statusCode = 504;
+        throw timeoutError;
+      }
+      if (error.statusCode) throw error;
+      log('error', 'AI provider request failed', { error: error.message });
+      const providerError = new Error('AI provider is unavailable.');
+      providerError.statusCode = 502;
+      throw providerError;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+}
+
 // ============================================================================
 // RATE LIMITING - FIX #9
 // ============================================================================
 
-function checkRateLimit(ip) {
-  const now = Date.now();
-  const bucket = rateLimit.get(ip) || [];
-  const recent = bucket.filter(timestamp => now - timestamp < RATE_LIMIT_WINDOW_MS);
-  recent.push(now);
-  rateLimit.set(ip, recent);
-  if (recent.length > RATE_LIMIT_MAX_REQUESTS) {
-    log('warn', 'Rate limit exceeded', { ip, limit: RATE_LIMIT_MAX_REQUESTS });
-    return false;
-  }
-  return true;
-}
-
-function checkAuthRateLimit(ip) {
-  const now = Date.now();
-  const bucket = authRateLimit.get(ip) || [];
-  const recent = bucket.filter(timestamp => now - timestamp < AUTH_RATE_LIMIT_WINDOW_MS);
-  recent.push(now);
-  authRateLimit.set(ip, recent);
-  if (recent.length > AUTH_RATE_LIMIT_MAX_REQUESTS) {
-    log('warn', 'Auth rate limit exceeded', { ip, limit: AUTH_RATE_LIMIT_MAX_REQUESTS });
-    return false;
-  }
-  return true;
+function createRateLimiter(windowMs, maxRequests, label) {
+  const buckets = new Map();
+  return ip => {
+    const now = Date.now();
+    const bucket = buckets.get(ip) || [];
+    const recent = bucket.filter(timestamp => now - timestamp < windowMs);
+    recent.push(now);
+    buckets.set(ip, recent);
+    if (recent.length > maxRequests) {
+      log('warn', `${label} rate limit exceeded`, { ip, limit: maxRequests });
+      return false;
+    }
+    return true;
+  };
 }
 
 // ============================================================================
@@ -194,18 +290,23 @@ function parseBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
     let size = 0;
+    let payloadTooLarge = false;
 
     req.on('data', chunk => {
+      if (payloadTooLarge) return;
       size += chunk.length;
       if (size > config.maxPayloadSize) {
-        reject(new Error(`Payload exceeds maximum size of ${config.maxPayloadSize} bytes`));
-        req.socket.destroy();
+        payloadTooLarge = true;
+        const error = new Error(`Payload exceeds maximum size of ${config.maxPayloadSize} bytes`);
+        error.statusCode = 413;
+        reject(error);
         return;
       }
       body += chunk.toString();
     });
 
     req.on('end', () => {
+      if (payloadTooLarge) return;
       try {
         const parsed = body ? JSON.parse(body) : {};
         if (typeof parsed !== 'object' || parsed === null) {
@@ -227,6 +328,24 @@ function validatePrompt(prompt) {
   if (trimmed.length < 3) return 'Prompt must be at least 3 characters long.';
   if (trimmed.length > 1200) return 'Prompt is too long.';
   return null;
+}
+
+function validateGeneratedFiles(files) {
+  const allowedFiles = ['index.html', 'styles.css', 'app.js'];
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return false;
+  if (Object.keys(files).some(filename => !allowedFiles.includes(filename))) return false;
+  if (!allowedFiles.every(filename =>
+    typeof files[filename] === 'string' &&
+    files[filename].trim().length > 0 &&
+    Buffer.byteLength(files[filename], 'utf8') <= 180000
+  )) return false;
+  if (
+    !/<link\b[^>]*\bhref=["'](?:\.\/)?styles\.css["']/i.test(files['index.html']) ||
+    !/<script\b[^>]*\bsrc=["'](?:\.\/)?app\.js["']/i.test(files['index.html'])
+  ) return false;
+  return allowedFiles.reduce((total, filename) =>
+    total + Buffer.byteLength(files[filename], 'utf8'), 0
+  ) <= 450000;
 }
 
 // ============================================================================
@@ -319,15 +438,19 @@ function createStorage(storageFile, storageType = 'file', databaseUrl = '') {
     }
   }
 
-  function listProjects() { return readProjects(); }
+  function listProjects(userId) {
+    return readProjects().filter(project => project.userId === userId);
+  }
 
-  function createProject(project) {
+  function createProject(project, userId) {
     const projects = readProjects();
     const normalizedProject = {
       id: project.id || `project-${Date.now()}-${projects.length + 1}`,
       title: project.title || 'Untitled project',
       prompt: project.prompt || '',
       projectType: project.projectType || 'app',
+      userId,
+      ...(project.files ? { files: project.files } : {}),
       createdAt: project.createdAt || new Date().toISOString()
     };
     projects.push(normalizedProject);
@@ -346,6 +469,9 @@ function createHandler(options = {}) {
   const storage = createStorage(options.storageFile, config.storageType, config.databaseUrl);
   const userStore = createJsonStore(options.userStoreFile || path.join(__dirname, 'data', 'users.json'), []);
   const billingStore = createJsonStore(options.billingStoreFile || path.join(__dirname, 'data', 'billing.json'), []);
+  const checkRateLimit = createRateLimiter(RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_REQUESTS, 'Rate limit');
+  const checkAuthRateLimit = createRateLimiter(AUTH_RATE_LIMIT_WINDOW_MS, AUTH_RATE_LIMIT_MAX_REQUESTS, 'Auth rate limit');
+  const generatePlan = createAIPlanGenerator({ ...config, ...options.aiConfig });
 
   function getUsers() {
     const users = userStore.read();
@@ -420,7 +546,13 @@ function createHandler(options = {}) {
     // HEALTH CHECK
     if (req.method === 'GET' && url.pathname === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', service: 'x-ai-prototype', security: 'enabled', timestamp: new Date().toISOString() }));
+      res.end(JSON.stringify({
+        status: 'ok',
+        service: 'x-ai-prototype',
+        aiConfigured: Boolean(config.aiApiKey),
+        security: 'enabled',
+        timestamp: new Date().toISOString()
+      }));
       logRequest('GET', '/api/health', 200);
       return;
     }
@@ -447,15 +579,10 @@ function createHandler(options = {}) {
           return;
         }
 
+        const plan = await generatePlan(prompt);
         const response = {
           success: true,
-          projectType: 'app',
-          summary: `Plan for: ${prompt}`,
-          blueprint: {
-            pages: ['Home'],
-            features: ['Prompt-driven generation', 'Preview support', 'Security hardening'],
-            techStack: ['Node.js', 'HTML/CSS/JS']
-          },
+          ...plan,
           security: { headersApplied: true, rateLimiting: true, tokenValidation: true },
           timestamp: new Date().toISOString()
         };
@@ -464,9 +591,10 @@ function createHandler(options = {}) {
         logRequest('POST', '/api/generate', 200);
       } catch (error) {
         log('error', 'Generate endpoint error', { error: error.message });
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Invalid request: ' + error.message }));
-        logRequest('POST', '/api/generate', 400);
+        const statusCode = error.statusCode || 400;
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error.message }));
+        logRequest('POST', '/api/generate', statusCode);
       }
       return;
     }
@@ -491,15 +619,22 @@ function createHandler(options = {}) {
           return;
         }
 
-        const project = storage.createProject(body);
+        if (body.files !== undefined && !validateGeneratedFiles(body.files)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Generated app files are invalid.' }));
+          logRequest('POST', '/api/projects', 400);
+          return;
+        }
+
+        const project = storage.createProject(body, auth.userId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, project }));
         logRequest('POST', '/api/projects', 200);
       } catch (error) {
         log('error', 'Projects POST error', { error: error.message });
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(error.statusCode === 413 ? 413 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Failed to create project' }));
-        logRequest('POST', '/api/projects', 400);
+        logRequest('POST', '/api/projects', error.statusCode === 413 ? 413 : 400);
       }
       return;
     }
@@ -514,7 +649,7 @@ function createHandler(options = {}) {
       }
 
       try {
-        const projects = storage.listProjects();
+        const projects = storage.listProjects(auth.userId);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ projects }));
         logRequest('GET', '/api/projects', 200);
@@ -571,9 +706,9 @@ function createHandler(options = {}) {
         logRequest('POST', '/api/auth/register', 200);
       } catch (error) {
         log('error', 'Registration error', { error: error.message });
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(error.statusCode === 413 ? 413 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: error.message }));
-        logRequest('POST', '/api/auth/register', 400);
+        logRequest('POST', '/api/auth/register', error.statusCode === 413 ? 413 : 400);
       }
       return;
     }
@@ -609,9 +744,9 @@ function createHandler(options = {}) {
         logRequest('POST', '/api/auth/login', 200);
       } catch (error) {
         log('error', 'Login error', { error: error.message });
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(error.statusCode === 413 ? 413 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Login failed' }));
-        logRequest('POST', '/api/auth/login', 400);
+        logRequest('POST', '/api/auth/login', error.statusCode === 413 ? 413 : 400);
       }
       return;
     }
@@ -657,9 +792,9 @@ function createHandler(options = {}) {
         logRequest('POST', '/api/billing/checkout', 200);
       } catch (error) {
         log('error', 'Billing error', { error: error.message });
-        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.writeHead(error.statusCode === 413 ? 413 : 400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Checkout failed' }));
-        logRequest('POST', '/api/billing/checkout', 400);
+        logRequest('POST', '/api/billing/checkout', error.statusCode === 413 ? 413 : 400);
       }
       return;
     }

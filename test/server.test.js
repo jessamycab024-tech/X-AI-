@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { createHandler } = require('../server');
@@ -36,29 +37,108 @@ test('health endpoint returns ok', async () => {
   assert.equal(res.headers['X-Frame-Options'], 'DENY');
 });
 
-test('generate endpoint returns a structured plan', async () => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-generate-'));
+test('oversized request bodies receive a 413 response', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-payload-'));
   const handler = createHandler({ userStoreFile: path.join(tempDir, 'users.json') });
   const registerRes = createMockResponse();
   await handler({
     method: 'POST',
     url: '/api/auth/register',
-    body: { email: 'generate@example.com', password: 'secretpass', name: 'Generate User' }
+    body: { email: 'payload@example.com', password: 'secretpass', name: 'Payload User' }
   }, registerRes);
   const { token } = JSON.parse(registerRes.body);
-  const req = {
+
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/generate`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'x'.repeat(1024 * 1024) })
+    });
+
+    assert.equal(response.status, 413);
+    assert.match((await response.json()).error, /Payload exceeds maximum size/);
+  } finally {
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+const liveProviderTest =
+  process.env.AI_LIVE_TEST === '1' && process.env.AI_API_KEY ? test : test.skip;
+
+liveProviderTest('live provider generates a hostable app', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-live-generate-'));
+  const server = http.createServer(createHandler({
+    userStoreFile: path.join(tempDir, 'users.json')
+  }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  try {
+    const address = server.address();
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const registerResponse = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'live-provider@example.com',
+        password: 'secretpass',
+        name: 'Live Provider Test'
+      })
+    });
+    const { token } = await registerResponse.json();
+    assert.equal(registerResponse.status, 200);
+
+    const response = await fetch(`${baseUrl}/api/generate`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json'
+      },
+      body: JSON.stringify({
+        prompt: 'Build a simple recipe planner with filtering by cuisine and a form to add recipes.'
+      })
+    });
+
+    const responseText = await response.text();
+    assert.equal(response.status, 200, responseText);
+    const result = JSON.parse(responseText);
+    assert.ok(result.summary);
+    assert.ok(result.files['index.html'].includes('styles.css'));
+    assert.ok(result.files['index.html'].includes('app.js'));
+    assert.ok(result.files['styles.css'].length > 0);
+    assert.ok(result.files['app.js'].length > 0);
+  } finally {
+    await new Promise((resolve, reject) =>
+      server.close(error => error ? reject(error) : resolve())
+    );
+  }
+});
+
+test('generation reports missing AI configuration instead of returning a fake plan', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-unconfigured-ai-'));
+  const handler = createHandler({
+    userStoreFile: path.join(tempDir, 'users.json'),
+    aiConfig: { aiApiKey: '' }
+  });
+  const registerRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'unconfigured@example.com', password: 'secretpass', name: 'No Model' }
+  }, registerRes);
+
+  const generateRes = createMockResponse();
+  await handler({
     method: 'POST',
     url: '/api/generate',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify({ prompt: 'Build a task manager app' })
-  };
-  const res = createMockResponse();
+    headers: { authorization: `Bearer ${JSON.parse(registerRes.body).token}` },
+    body: { prompt: 'Build a task manager app' }
+  }, generateRes);
 
-  await handler(req, res);
-
-  assert.equal(res.statusCode, 200);
-  assert.match(res.body, /"projectType":"app"/);
-  assert.match(res.body, /"summary"/);
+  assert.equal(generateRes.statusCode, 503);
+  assert.match(JSON.parse(generateRes.body).error, /AI_API_KEY/);
 });
 
 test('projects are persisted and retrievable', async () => {
@@ -79,7 +159,16 @@ test('projects are persisted and retrievable', async () => {
     method: 'POST',
     url: '/api/projects',
     headers: { authorization: `Bearer ${token}` },
-    body: { title: 'Sample app', prompt: 'Build a landing page', projectType: 'app' }
+    body: {
+      title: 'Sample app',
+      prompt: 'Build a landing page',
+      projectType: 'app',
+      files: {
+        'index.html': '<!doctype html><link rel="stylesheet" href="styles.css"><script src="app.js"></script>',
+        'styles.css': 'body { color: black; }',
+        'app.js': 'document.title = "Sample app";'
+      }
+    }
   };
   const createRes = createMockResponse();
 
@@ -97,6 +186,23 @@ test('projects are persisted and retrievable', async () => {
   const list = JSON.parse(listRes.body);
   assert.equal(list.projects.length, 1);
   assert.equal(list.projects[0].id, created.project.id);
+  assert.equal(list.projects[0].files['app.js'], 'document.title = "Sample app";');
+
+  const otherRegisterRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'another@example.com', password: 'secretpass', name: 'Another User' }
+  }, otherRegisterRes);
+  const otherToken = JSON.parse(otherRegisterRes.body).token;
+  const otherProjectsRes = createMockResponse();
+  await handler({
+    method: 'GET',
+    url: '/api/projects',
+    headers: { authorization: `Bearer ${otherToken}` }
+  }, otherProjectsRes);
+
+  assert.deepEqual(JSON.parse(otherProjectsRes.body).projects, []);
 });
 
 test('auth register and login flow works', async () => {

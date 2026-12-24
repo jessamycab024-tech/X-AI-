@@ -46,10 +46,82 @@ button {
   color: #0f172a;
 }
 
+.secondary-button {
+  color: #f8fafc;
+  background: #334155;
+}
+
+label {
+  display: block;
+  margin-top: 0.75rem;
+}
+
 ul {
   padding-left: 1rem;
 }
 
 pre {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.results details {
+  margin-top: 1rem;
+  border-top: 1px solid #334155;
+  padding-top: 0.75rem;
+}
+
+.results summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.results details pre {
+  max-height: 28rem;
+  overflow: auto;
+  padding: 1rem;
+  background: #020617;
+  border-radius: 8px;
+}
+
+.sensor-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 1rem;
+}
+
+.sensor-controls section {
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 1rem;
+}
+
+.sensor-controls button {
+  margin-right: 0.35rem;
+}
+
+.sensor-controls video {
+  width: 100%;
+  max-height: 16rem;
+  background: #020617;
+  border-radius: 8px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+#model-status {
+  padding: 0.65rem 0.8rem;
+  border-radius: 8px;
+  background: rgb(15 23 42 / 45%);
+}
+
+#model-status[data-ready="false"] {
+  color: #fde68a;
+}
+
+#model-status[data-ready="true"] {
+  color: #bbf7d0;
 }

@@ -10,26 +10,37 @@
     <main class="app-shell">
       <section class="hero">
         <h1>X AI Prototype</h1>
-        <p>Describe an app or website and the prototype will return an initial build plan.</p>
+        <p>Describe what you need and the configured model will build a small, static app you can download and host.</p>
+        <p id="model-status" role="status">Checking model configuration…</p>
         <form id="prompt-form">
           <textarea id="prompt" rows="4" placeholder="Build a modern landing page for a startup"></textarea>
-          <button type="submit">Generate</button>
+          <button type="submit">Build app</button>
         </form>
       </section>
 
       <section class="panel" id="auth-panel">
-        <h2>Sign up</h2>
+        <h2 id="auth-title">Create an account</h2>
         <form id="auth-form">
-          <input id="name" placeholder="Name" />
-          <input id="email" placeholder="Email" />
-          <input id="password" type="password" placeholder="Password" />
-          <button type="submit">Create account</button>
+          <label for="name" id="name-label">Name</label>
+          <input id="name" name="name" autocomplete="name" placeholder="Name" required />
+          <label for="email">Email</label>
+          <input id="email" name="email" type="email" autocomplete="email" placeholder="Email" required />
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" placeholder="Password" minlength="8" required />
+          <button type="submit" id="auth-submit">Create account</button>
         </form>
-        <p id="auth-status">Create an account to unlock billing and project history.</p>
+        <button type="button" class="secondary-button" id="auth-mode-toggle">Already have an account? Sign in</button>
+        <p id="auth-status" aria-live="polite">Sign in or create an account to generate and save projects.</p>
+      </section>
+
+      <section class="panel" id="account-panel" style="display: none;">
+        <p id="account-status" aria-live="polite"></p>
+        <button type="button" class="secondary-button" id="sign-out">Sign out</button>
       </section>
 
       <section class="panel" id="billing-panel" style="display: none;">
-        <h2>Billing</h2>
+        <h2>Plans</h2>
+        <p>Checkout is a demo only; it creates a sample invoice and does not charge you.</p>
         <form id="checkout-form">
           <label for="plan">Choose a plan</label>
           <select id="plan">
@@ -44,6 +55,39 @@
       <section class="panel">
         <h2>Projects</h2>
         <ul id="projects-list"></ul>
+      </section>
+
+      <section class="panel" id="sensing-panel">
+        <h2>Optional local sensing</h2>
+        <p>Nothing starts until you choose a control below. Audio levels and session action counts are processed in this tab only; raw sound and camera frames are never saved or uploaded. Sensors stop when you leave this tab.</p>
+
+        <div class="sensor-controls">
+          <section>
+            <h3>Sound level</h3>
+            <p id="mic-status" aria-live="polite">Microphone is off.</p>
+            <p id="mic-level">No sound measurement.</p>
+            <button type="button" id="mic-start">Enable microphone measurement</button>
+            <button type="button" id="mic-stop" disabled>Stop microphone</button>
+          </section>
+
+          <section>
+            <h3>Camera</h3>
+            <p id="camera-status" aria-live="polite">Camera is off.</p>
+            <video id="camera-preview" autoplay muted playsinline hidden></video>
+            <button type="button" id="camera-start">Enable local camera preview</button>
+            <button type="button" id="camera-stop" disabled>Stop camera</button>
+            <p>Eye direction is not measured. This prototype does not estimate gaze.</p>
+          </section>
+
+          <section>
+            <h3>Tab activity</h3>
+            <p>Counts pointer and keyboard actions in this tab only, while this optional session is active.</p>
+            <p id="activity-metrics" aria-live="polite">No activity metrics collected.</p>
+            <button type="button" id="activity-start">Start local activity metrics</button>
+            <button type="button" id="activity-stop" disabled>Stop metrics</button>
+            <button type="button" id="activity-reset">Clear session metrics</button>
+          </section>
+        </div>
       </section>
 
       <section class="results" id="results"></section>

@@ -1,5 +1,15 @@
 # X AI
 
+## Running the model-backed planner
+
+The current app can call an OpenAI-compatible chat-completions API to create a product plan and a small static website (`index.html`, `styles.css`, and `app.js`). Sign in, enter a short request, then download the generated files and host them together; saved projects retain their files and are scoped to the signed-in account. Copy `env.example` to `.env`, set `AI_API_KEY` to a provider key, and configure `AI_BASE_URL` and `AI_MODEL` for that provider. The key stays on the server and is never sent to the browser. The generation endpoint requires a signed-in user and returns an explicit configuration error if no key is set.
+
+The standard test suite does not call a paid external model. To verify a live provider request intentionally, configure `AI_API_KEY` and run `AI_LIVE_TEST=1 npm test`.
+
+Generated source is displayed as text and downloaded, not executed by this server. The app does not yet generate backend code, run tests on generated projects, provide a live preview, or deploy projects. Projects and invoices are still stored locally as JSON; checkout creates a sample invoice and does not charge a payment method.
+
+The optional sensing panel starts only from user clicks and requires browser permissions. Microphone input is reduced in-tab to a live relative level; camera is preview-only; app action metrics are aggregate counts for the current tab session. Raw media and activity events are not saved or sent to the server, and sensors stop when the tab is hidden. Eye tracking, phone-wide usage tracking, and predictive behavioral profiling are not implemented.
+
 ## Vision
 X AI is an autonomous product-building intelligence system that can turn a short prompt into a working app or website, then continuously improve it through feedback, testing, and tool integration.
 
