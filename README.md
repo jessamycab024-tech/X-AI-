@@ -10,6 +10,14 @@ Generated source is displayed as text and downloaded, not executed by this serve
 
 The optional sensing panel starts only from user clicks and requires browser permissions. Microphone input is reduced in-tab to a live relative level; camera is preview-only; app action metrics are aggregate counts for the current tab session. Raw media and activity events are not saved or sent to the server, and sensors stop when the tab is hidden. Eye tracking, phone-wide usage tracking, and predictive behavioral profiling are not implemented.
 
+The crypto paper-trading panel uses public Binance daily candles for BTC/USDT and ETH/USDT. Its example strategy compares 7-day and 20-day simple moving averages with a 0.5% threshold, allocates at most 10% of virtual equity per simulated buy, and applies a 0.1% simulated fee. It starts with $10,000 virtual cash, stores per-account simulated results locally, and can run on demand or every five minutes while the tab is visible.
+
+### Read-only exchange connections
+
+The exchange panel uses CCXT's supported exchange catalog (availability and features vary by venue) to verify and save individual users' exchange API credentials, read balances, and request candle-based AI commentary for spot markets. It does not place orders or promise returns. Use API keys with read-only permissions and disable trading and withdrawals at the exchange. Exchange credentials are encrypted at rest using AES-256-GCM and are never sent to the AI provider; only public OHLCV candle data and the exchange/market/timeframe identifiers are used for analysis.
+
+Set `EXCHANGE_VAULT_KEY` in `.env` to a persistent, secret 32-byte base64 key before connecting accounts. Generate one with `openssl rand -base64 32`. Back up this key securely: changing or losing it makes saved credentials undecryptable. Serve the app over HTTPS; the browser blocks credential submission over non-local HTTP. The prototype stores encrypted connections in a local JSON file under `data/`, so production use requires durable, access-controlled storage and a protected deployment secret. Never commit `.env` or the vault key.
+
 ## Vision
 X AI is an autonomous product-building intelligence system that can turn a short prompt into a working app or website, then continuously improve it through feedback, testing, and tool integration.
 

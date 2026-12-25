@@ -4,7 +4,12 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { createHandler } = require('../server');
+const {
+  analyzeCryptoCandles,
+  createHandler,
+  decryptExchangeCredentials,
+  encryptExchangeCredentials
+} = require('../server');
 
 function createMockResponse() {
   return {
@@ -35,6 +40,44 @@ test('health endpoint returns ok', async () => {
   assert.match(res.body, /"status":"ok"/);
   assert.equal(res.headers['X-Content-Type-Options'], 'nosniff');
   assert.equal(res.headers['X-Frame-Options'], 'DENY');
+});
+
+test('crypto market analysis uses the published SMA signal rules', () => {
+  const rising = analyzeCryptoCandles(Array.from({ length: 20 }, (_, index) => index + 1));
+  const falling = analyzeCryptoCandles(Array.from({ length: 20 }, (_, index) => 20 - index));
+  const flat = analyzeCryptoCandles(Array.from({ length: 20 }, () => 10));
+
+  assert.equal(rising.signal, 'BUY');
+  assert.equal(falling.signal, 'SELL');
+  assert.equal(flat.signal, 'HOLD');
+  assert.equal(rising.candlesAnalyzed, 20);
+  assert.throws(() => analyzeCryptoCandles(Array(19).fill(10)), /At least 20 daily candles/);
+});
+
+test('exchange credentials are encrypted and authenticated with the vault key', () => {
+  const key = require('node:crypto').randomBytes(32).toString('base64');
+  const credentials = { apiKey: 'key', secret: 'secret', password: 'passphrase' };
+  const encrypted = encryptExchangeCredentials(credentials, key);
+
+  assert.notEqual(encrypted.ciphertext, Buffer.from(JSON.stringify(credentials)).toString('base64'));
+  assert.deepEqual(decryptExchangeCredentials(encrypted, key), credentials);
+  assert.throws(() => decryptExchangeCredentials(encrypted, require('node:crypto').randomBytes(32).toString('base64')), /Unable to decrypt/);
+});
+
+test('exchange catalog is public and exchange connection listing requires authentication', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-exchanges-'));
+  const handler = createHandler({
+    userStoreFile: path.join(tempDir, 'users.json'),
+    exchangeCredentialsStoreFile: path.join(tempDir, 'exchanges.json')
+  });
+  const catalogRes = createMockResponse();
+  await handler({ method: 'GET', url: '/api/exchanges/catalog' }, catalogRes);
+  assert.equal(catalogRes.statusCode, 200);
+  assert.ok(JSON.parse(catalogRes.body).exchanges.includes('binance'));
+
+  const connectionsRes = createMockResponse();
+  await handler({ method: 'GET', url: '/api/exchanges' }, connectionsRes);
+  assert.equal(connectionsRes.statusCode, 401);
 });
 
 test('oversized request bodies receive a 413 response', async () => {
@@ -203,6 +246,38 @@ test('projects are persisted and retrievable', async () => {
   }, otherProjectsRes);
 
   assert.deepEqual(JSON.parse(otherProjectsRes.body).projects, []);
+});
+
+test('paper portfolio is private and starts with virtual cash', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xai-paper-'));
+  const handler = createHandler({
+    paperTradingStoreFile: path.join(tempDir, 'paper.json'),
+    userStoreFile: path.join(tempDir, 'users.json')
+  });
+  const registerRes = createMockResponse();
+  await handler({
+    method: 'POST',
+    url: '/api/auth/register',
+    body: { email: 'paper@example.com', password: 'secretpass', name: 'Paper Trader' }
+  }, registerRes);
+
+  const portfolioRes = createMockResponse();
+  await handler({
+    method: 'GET',
+    url: '/api/trading/paper',
+    headers: { authorization: `Bearer ${JSON.parse(registerRes.body).token}` }
+  }, portfolioRes);
+  const portfolio = JSON.parse(portfolioRes.body);
+
+  assert.equal(portfolioRes.statusCode, 200);
+  assert.equal(portfolio.account.cash, 10000);
+  assert.equal(portfolio.isPaperTrading, true);
+  assert.deepEqual(portfolio.markets, ['BTCUSDT', 'ETHUSDT']);
+  assert.match(portfolio.disclaimer, /Simulated trading only/);
+
+  const unauthorizedRes = createMockResponse();
+  await handler({ method: 'GET', url: '/api/trading/paper' }, unauthorizedRes);
+  assert.equal(unauthorizedRes.statusCode, 401);
 });
 
 test('auth register and login flow works', async () => {

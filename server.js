@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const ccxt = require('ccxt');
 
 // ============================================================================
 // CONFIGURATION & SECURITY SETUP
@@ -35,7 +36,8 @@ function loadConfig() {
     aiApiKey: process.env.AI_API_KEY || '',
     aiBaseUrl: process.env.AI_BASE_URL || 'https://api.openai.com/v1',
     aiModel: process.env.AI_MODEL || 'gpt-4o-mini',
-    aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS || 45000)
+    aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS || 45000),
+    exchangeVaultKey: process.env.EXCHANGE_VAULT_KEY || ''
   };
 }
 
@@ -50,6 +52,10 @@ const MAX_EMAIL_LENGTH = 255;
 const MAX_PASSWORD_LENGTH = 256;
 const MAX_NAME_LENGTH = 255;
 const MIN_PASSWORD_LENGTH = 8;
+const PAPER_STARTING_CASH = 10000;
+const PAPER_TRADE_FRACTION = 0.1;
+const PAPER_TRADING_FEE = 0.001;
+const PAPER_MARKETS = ['BTCUSDT', 'ETHUSDT'];
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -231,6 +237,89 @@ function createAIPlanGenerator(aiConfig) {
   };
 }
 
+function createMarketAnalyzer(aiConfig) {
+  return async function analyzeMarket(exchangeId, symbol, timeframe, candles) {
+    if (!aiConfig.aiApiKey) {
+      const error = new Error('AI model is not configured. Set AI_API_KEY on the server.');
+      error.statusCode = 503;
+      throw error;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), aiConfig.aiTimeoutMs);
+    try {
+      const response = await fetch(
+        `${aiConfig.aiBaseUrl.replace(/\/+$/, '')}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${aiConfig.aiApiKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model: aiConfig.aiModel,
+            messages: [
+              {
+                role: 'system',
+                content: 'Analyze only the supplied historical OHLCV data. Return JSON with stance (bullish, neutral, or bearish), summary (string), evidence (array of strings), and risks (array of strings). This is educational market commentary, not investment advice. Never promise returns, claim certainty, or instruct the user to buy or sell. Mention that historical data cannot predict future prices.'
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({ exchange: exchangeId, symbol, timeframe, candles })
+              }
+            ],
+            response_format: { type: 'json_object' }
+          }),
+          signal: controller.signal
+        }
+      );
+      if (!response.ok) {
+        const error = new Error('AI market analysis provider request failed.');
+        error.statusCode = 502;
+        throw error;
+      }
+
+      const result = await response.json();
+      const analysis = JSON.parse(result.choices?.[0]?.message?.content);
+      if (
+        !['bullish', 'neutral', 'bearish'].includes(analysis.stance) ||
+        typeof analysis.summary !== 'string' ||
+        analysis.summary.trim().length === 0 ||
+        analysis.summary.length > 2000 ||
+        !Array.isArray(analysis.evidence) ||
+        !Array.isArray(analysis.risks) ||
+        analysis.evidence.length > 10 ||
+        analysis.risks.length > 10 ||
+        [...analysis.evidence, ...analysis.risks].some(
+          item => typeof item !== 'string' || item.length > 500
+        )
+      ) {
+        const error = new Error('AI returned an invalid market analysis.');
+        error.statusCode = 502;
+        throw error;
+      }
+      return {
+        stance: analysis.stance,
+        summary: analysis.summary,
+        evidence: analysis.evidence,
+        risks: analysis.risks
+      };
+    } catch (error) {
+      if (error.statusCode) throw error;
+      if (error.name === 'AbortError') {
+        const timeoutError = new Error('AI market analysis timed out.');
+        timeoutError.statusCode = 504;
+        throw timeoutError;
+      }
+      const providerError = new Error('AI market analysis provider is unavailable.');
+      providerError.statusCode = 502;
+      throw providerError;
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+}
+
 // ============================================================================
 // RATE LIMITING - FIX #9
 // ============================================================================
@@ -346,6 +435,128 @@ function validateGeneratedFiles(files) {
   return allowedFiles.reduce((total, filename) =>
     total + Buffer.byteLength(files[filename], 'utf8'), 0
   ) <= 450000;
+}
+
+function analyzeCryptoCandles(candles) {
+  if (!Array.isArray(candles) || candles.length < 20) {
+    throw new Error('At least 20 daily candles are required for analysis.');
+  }
+  const closes = candles.map(candle => Number(Array.isArray(candle) ? candle[4] : candle));
+  if (closes.some(close => !Number.isFinite(close) || close <= 0)) {
+    throw new Error('Market data contains invalid closing prices.');
+  }
+
+  const average = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+  const shortSma = average(closes.slice(-7));
+  const longSma = average(closes.slice(-20));
+  const change24hPercent = ((closes.at(-1) / closes.at(-2)) - 1) * 100;
+  let signal = 'HOLD';
+  if (shortSma > longSma * 1.005) signal = 'BUY';
+  if (shortSma < longSma * 0.995) signal = 'SELL';
+
+  return {
+    signal,
+    price: closes.at(-1),
+    shortSma,
+    longSma,
+    change24hPercent,
+    candlesAnalyzed: closes.length
+  };
+}
+
+function getExchangeVaultKey(encodedKey) {
+  const key = Buffer.from(encodedKey, 'base64');
+  if (!encodedKey || key.length !== 32) {
+    const error = new Error('Exchange connections are not configured. Set a 32-byte base64 EXCHANGE_VAULT_KEY.');
+    error.statusCode = 503;
+    throw error;
+  }
+  return key;
+}
+
+function encryptExchangeCredentials(credentials, encodedKey) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getExchangeVaultKey(encodedKey), iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(credentials), 'utf8'),
+    cipher.final()
+  ]);
+  return {
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64')
+  };
+}
+
+function decryptExchangeCredentials(encrypted, encodedKey) {
+  try {
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      getExchangeVaultKey(encodedKey),
+      Buffer.from(encrypted.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(encrypted.tag, 'base64'));
+    const plaintext = Buffer.concat([
+      decipher.update(Buffer.from(encrypted.ciphertext, 'base64')),
+      decipher.final()
+    ]).toString('utf8');
+    return JSON.parse(plaintext);
+  } catch {
+    const error = new Error('Unable to decrypt exchange credentials. Verify EXCHANGE_VAULT_KEY.');
+    error.statusCode = 503;
+    throw error;
+  }
+}
+
+function createCcxtExchange(exchangeId, credentials = {}) {
+  if (!ccxt.exchanges.includes(exchangeId) || typeof ccxt[exchangeId] !== 'function') {
+    const error = new Error('Exchange is not supported by the configured connector library.');
+    error.statusCode = 400;
+    throw error;
+  }
+  const exchange = new ccxt[exchangeId]({
+    apiKey: credentials.apiKey,
+    secret: credentials.secret,
+    password: credentials.password,
+    uid: credentials.uid,
+    enableRateLimit: true,
+    options: { defaultType: 'spot' }
+  });
+  if (!exchange.has.fetchBalance) {
+    const error = new Error('This exchange does not support unified balance reads.');
+    error.statusCode = 400;
+    throw error;
+  }
+  return exchange;
+}
+
+async function fetchCryptoAnalysis(symbol) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const url = new URL('https://api.binance.com/api/v3/klines');
+    url.searchParams.set('symbol', symbol);
+    url.searchParams.set('interval', '1d');
+    url.searchParams.set('limit', '30');
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) {
+      const error = new Error(`Market data provider returned HTTP ${response.status}.`);
+      error.statusCode = 502;
+      throw error;
+    }
+    return analyzeCryptoCandles(await response.json());
+  } catch (error) {
+    if (error.statusCode) throw error;
+    const marketError = new Error(
+      error.name === 'AbortError'
+        ? 'Market data request timed out.'
+        : 'Live crypto market data is unavailable.'
+    );
+    marketError.statusCode = error.name === 'AbortError' ? 504 : 502;
+    throw marketError;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // ============================================================================
@@ -469,9 +680,19 @@ function createHandler(options = {}) {
   const storage = createStorage(options.storageFile, config.storageType, config.databaseUrl);
   const userStore = createJsonStore(options.userStoreFile || path.join(__dirname, 'data', 'users.json'), []);
   const billingStore = createJsonStore(options.billingStoreFile || path.join(__dirname, 'data', 'billing.json'), []);
+  const paperTradingStore = createJsonStore(
+    options.paperTradingStoreFile || path.join(__dirname, 'data', 'paper-trading.json'),
+    { accounts: {} }
+  );
+  const exchangeCredentialsStore = createJsonStore(
+    options.exchangeCredentialsStoreFile || path.join(__dirname, 'data', 'exchange-connections.json'),
+    { accounts: {} }
+  );
   const checkRateLimit = createRateLimiter(RATE_LIMIT_WINDOW_MS, RATE_LIMIT_MAX_REQUESTS, 'Rate limit');
   const checkAuthRateLimit = createRateLimiter(AUTH_RATE_LIMIT_WINDOW_MS, AUTH_RATE_LIMIT_MAX_REQUESTS, 'Auth rate limit');
   const generatePlan = createAIPlanGenerator({ ...config, ...options.aiConfig });
+  const analyzeMarket = createMarketAnalyzer({ ...config, ...options.aiConfig });
+  const paperRunsInProgress = new Set();
 
   function getUsers() {
     const users = userStore.read();
@@ -658,6 +879,426 @@ function createHandler(options = {}) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Failed to list projects' }));
         logRequest('GET', '/api/projects', 500);
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/exchanges/catalog') {
+      const exchanges = ccxt.exchanges.filter(exchangeId => {
+        try {
+          return Boolean(createCcxtExchange(exchangeId).has.fetchBalance);
+        } catch {
+          return false;
+        }
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        exchanges,
+        mode: 'read-only',
+        note: 'Exchange availability, geographic eligibility, and supported capabilities vary by venue.'
+      }));
+      logRequest('GET', '/api/exchanges/catalog', 200);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/exchanges') {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest('GET', '/api/exchanges', 401);
+        return;
+      }
+      const store = exchangeCredentialsStore.read();
+      const accounts = store && typeof store === 'object' ? store.accounts : undefined;
+      const userConnections = accounts?.[auth.userId] || {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        connections: Object.entries(userConnections).map(([exchangeId, connection]) => ({
+          exchangeId,
+          connectedAt: connection.connectedAt
+        }))
+      }));
+      logRequest('GET', '/api/exchanges', 200);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/exchanges/connect') {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest('POST', '/api/exchanges/connect', 401);
+        return;
+      }
+      try {
+        const body = await parseBody(req);
+        getExchangeVaultKey(config.exchangeVaultKey);
+        if (
+          typeof body.exchangeId !== 'string' ||
+          typeof body.apiKey !== 'string' ||
+          typeof body.secret !== 'string' ||
+          !body.apiKey.trim() ||
+          !body.secret.trim() ||
+          body.apiKey.length > 1024 ||
+          body.secret.length > 2048 ||
+          (body.password !== undefined && (typeof body.password !== 'string' || body.password.length > 1024)) ||
+          (body.uid !== undefined && (typeof body.uid !== 'string' || body.uid.length > 1024))
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'A supported exchange, API key, and API secret are required.' }));
+          logRequest('POST', '/api/exchanges/connect', 400);
+          return;
+        }
+
+        const credentials = {
+          apiKey: body.apiKey,
+          secret: body.secret,
+          ...(body.password ? { password: body.password } : {}),
+          ...(body.uid ? { uid: body.uid } : {})
+        };
+        let exchange;
+        try {
+          exchange = createCcxtExchange(body.exchangeId, credentials);
+          await exchange.fetchBalance();
+
+          let store = exchangeCredentialsStore.read();
+          if (!store || typeof store !== 'object' || Array.isArray(store)) store = {};
+          if (!store.accounts || typeof store.accounts !== 'object' || Array.isArray(store.accounts)) store.accounts = {};
+          if (!store.accounts[auth.userId] || typeof store.accounts[auth.userId] !== 'object') {
+            store.accounts[auth.userId] = {};
+          }
+          store.accounts[auth.userId][body.exchangeId] = {
+            encryptedCredentials: encryptExchangeCredentials(credentials, config.exchangeVaultKey),
+            connectedAt: new Date().toISOString()
+          };
+          exchangeCredentialsStore.write(store);
+        } finally {
+          if (exchange) await exchange.close();
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          success: true,
+          exchangeId: body.exchangeId,
+          mode: 'read-only',
+          warning: 'Use an exchange API key with read-only permissions and withdrawals disabled.'
+        }));
+        logRequest('POST', '/api/exchanges/connect', 200);
+      } catch (error) {
+        log('warn', 'Exchange connection failed', { statusCode: error.statusCode || 502 });
+        const statusCode = error.statusCode || 502;
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: statusCode === 503
+            ? error.message
+            : 'Could not verify this exchange connection. Check the exchange, API permissions, and credentials.'
+        }));
+        logRequest('POST', '/api/exchanges/connect', statusCode);
+      }
+      return;
+    }
+
+    const exchangeRoute = url.pathname.match(/^\/api\/exchanges\/([a-z0-9_-]+)\/(balance|disconnect)$/);
+    if (exchangeRoute && (req.method === 'GET' || req.method === 'DELETE')) {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest(req.method, url.pathname, 401);
+        return;
+      }
+
+      const [, exchangeId, operation] = exchangeRoute;
+      if ((operation === 'balance' && req.method !== 'GET') ||
+          (operation === 'disconnect' && req.method !== 'DELETE')) {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method not allowed' }));
+        logRequest(req.method, url.pathname, 405);
+        return;
+      }
+
+      const store = exchangeCredentialsStore.read();
+      const connection = store?.accounts?.[auth.userId]?.[exchangeId];
+      if (!connection) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Exchange is not connected.' }));
+        logRequest(req.method, url.pathname, 404);
+        return;
+      }
+
+      if (operation === 'disconnect') {
+        delete store.accounts[auth.userId][exchangeId];
+        exchangeCredentialsStore.write(store);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true }));
+        logRequest('DELETE', url.pathname, 200);
+        return;
+      }
+
+      let exchange;
+      try {
+        const credentials = decryptExchangeCredentials(connection.encryptedCredentials, config.exchangeVaultKey);
+        exchange = createCcxtExchange(exchangeId, credentials);
+        const balance = await exchange.fetchBalance();
+        const assets = Object.keys(balance.total || {})
+          .filter(asset => Number.isFinite(balance.total[asset]) && balance.total[asset] > 0)
+          .map(asset => ({
+            asset,
+            total: balance.total[asset],
+            free: Number.isFinite(balance.free?.[asset]) ? balance.free[asset] : null,
+            used: Number.isFinite(balance.used?.[asset]) ? balance.used[asset] : null
+          }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ exchangeId, mode: 'read-only', assets }));
+        logRequest('GET', url.pathname, 200);
+      } catch (error) {
+        log('warn', 'Exchange balance request failed', { statusCode: error.statusCode || 502 });
+        const statusCode = error.statusCode || 502;
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: statusCode === 503
+            ? error.message
+            : 'Could not read this exchange balance. Check API permissions and exchange availability.'
+        }));
+        logRequest('GET', url.pathname, statusCode);
+      } finally {
+        if (exchange) await exchange.close();
+      }
+      return;
+    }
+
+    const exchangeAnalysisRoute = url.pathname.match(/^\/api\/exchanges\/([a-z0-9_-]+)\/analyze$/);
+    if (exchangeAnalysisRoute && req.method === 'POST') {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest('POST', url.pathname, 401);
+        return;
+      }
+
+      let exchange;
+      try {
+        const body = await parseBody(req);
+        const symbol = body.symbol;
+        const timeframe = body.timeframe || '1d';
+        if (
+          typeof symbol !== 'string' ||
+          symbol.length > 40 ||
+          !['1h', '4h', '1d'].includes(timeframe)
+        ) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Provide a valid market symbol and timeframe (1h, 4h, or 1d).' }));
+          logRequest('POST', url.pathname, 400);
+          return;
+        }
+        if (!config.aiApiKey) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'AI model is not configured. Set AI_API_KEY on the server.' }));
+          logRequest('POST', url.pathname, 503);
+          return;
+        }
+
+        const exchangeId = exchangeAnalysisRoute[1];
+        const store = exchangeCredentialsStore.read();
+        const connection = store?.accounts?.[auth.userId]?.[exchangeId];
+        if (!connection) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Connect this exchange before requesting analysis.' }));
+          logRequest('POST', url.pathname, 404);
+          return;
+        }
+
+        const credentials = decryptExchangeCredentials(connection.encryptedCredentials, config.exchangeVaultKey);
+        exchange = createCcxtExchange(exchangeId, credentials);
+        if (!exchange.has.fetchOHLCV) {
+          const error = new Error('This exchange does not support unified candle data.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const markets = await exchange.loadMarkets();
+        const market = markets[symbol];
+        if (!market || market.spot !== true || market.active === false) {
+          const error = new Error('Choose an active spot market supported by this exchange.');
+          error.statusCode = 400;
+          throw error;
+        }
+        const ohlcv = await exchange.fetchOHLCV(symbol, timeframe, undefined, 30);
+        if (!Array.isArray(ohlcv) || ohlcv.length < 20) {
+          const error = new Error('The exchange returned insufficient candle history.');
+          error.statusCode = 502;
+          throw error;
+        }
+        const candles = ohlcv.map(([timestamp, open, high, low, close, volume]) => ({
+          timestamp: new Date(timestamp).toISOString(),
+          open,
+          high,
+          low,
+          close,
+          volume
+        }));
+        const analysis = await analyzeMarket(exchangeId, symbol, timeframe, candles);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          exchangeId,
+          symbol,
+          timeframe,
+          analysis,
+          disclaimer: 'Educational commentary only, not a trading instruction. No order was placed. Past market data does not predict future returns.'
+        }));
+        logRequest('POST', url.pathname, 200);
+      } catch (error) {
+        const statusCode = error.statusCode || 502;
+        log('warn', 'Exchange market analysis failed', { statusCode });
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: statusCode === 400 || statusCode === 503
+            ? error.message
+            : 'Could not retrieve exchange candles or complete AI analysis.'
+        }));
+        logRequest('POST', url.pathname, statusCode);
+      } finally {
+        if (exchange) await exchange.close();
+      }
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/trading/paper') {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest('GET', '/api/trading/paper', 401);
+        return;
+      }
+
+      const store = paperTradingStore.read();
+      const savedAccount = store && typeof store === 'object'
+        ? store.accounts?.[auth.userId]
+        : undefined;
+      const account = savedAccount &&
+        Number.isFinite(savedAccount.cash) &&
+        savedAccount.positions &&
+        typeof savedAccount.positions === 'object' &&
+        Array.isArray(savedAccount.trades)
+        ? savedAccount
+        : {
+        cash: PAPER_STARTING_CASH,
+        positions: {},
+        trades: []
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        account,
+        markets: PAPER_MARKETS,
+        isPaperTrading: true,
+        strategy: 'Daily 7/20 simple moving-average crossover with a 0.5% signal threshold; 10% of virtual equity per simulated buy; 0.1% simulated fee.',
+        disclaimer: 'Simulated trading only. Past data and technical indicators do not predict future returns.'
+      }));
+      logRequest('GET', '/api/trading/paper', 200);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/trading/paper/run') {
+      const auth = verifyAuthentication(req);
+      if (!auth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        logRequest('POST', '/api/trading/paper/run', 401);
+        return;
+      }
+      if (paperRunsInProgress.has(auth.userId)) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'A paper-trading run is already in progress.' }));
+        logRequest('POST', '/api/trading/paper/run', 409);
+        return;
+      }
+
+      paperRunsInProgress.add(auth.userId);
+      try {
+        const analysis = {};
+        for (const symbol of PAPER_MARKETS) {
+          analysis[symbol] = await fetchCryptoAnalysis(symbol);
+        }
+
+        let store = paperTradingStore.read();
+        if (!store || typeof store !== 'object' || Array.isArray(store)) store = {};
+        if (!store.accounts || typeof store.accounts !== 'object' || Array.isArray(store.accounts)) store.accounts = {};
+        const savedAccount = store.accounts[auth.userId];
+        const account = savedAccount &&
+          Number.isFinite(savedAccount.cash) &&
+          savedAccount.positions &&
+          typeof savedAccount.positions === 'object' &&
+          Array.isArray(savedAccount.trades)
+          ? savedAccount
+          : {
+          cash: PAPER_STARTING_CASH,
+          positions: {},
+          trades: []
+        };
+        const actions = [];
+
+        for (const [symbol, market] of Object.entries(analysis)) {
+          const position = account.positions[symbol];
+          const equity = account.cash + Object.entries(account.positions).reduce(
+            (total, [heldSymbol, heldPosition]) =>
+              total + heldPosition.quantity * (analysis[heldSymbol]?.price || heldPosition.lastPrice),
+            0
+          );
+          if (market.signal === 'BUY' && !position && account.cash > 0) {
+            const spend = Math.min(account.cash, equity * PAPER_TRADE_FRACTION);
+            const quantity = spend / (market.price * (1 + PAPER_TRADING_FEE));
+            const fee = spend - quantity * market.price;
+            account.cash -= spend;
+            account.positions[symbol] = {
+              quantity,
+              averageEntryPrice: market.price,
+              lastPrice: market.price
+            };
+            actions.push({ symbol, action: 'PAPER_BUY', price: market.price, quantity, fee });
+          } else if (market.signal === 'SELL' && position) {
+            const gross = position.quantity * market.price;
+            const fee = gross * PAPER_TRADING_FEE;
+            account.cash += gross - fee;
+            delete account.positions[symbol];
+            actions.push({ symbol, action: 'PAPER_SELL', price: market.price, quantity: position.quantity, fee });
+          } else {
+            actions.push({ symbol, action: 'HOLD', price: market.price });
+          }
+          if (account.positions[symbol]) account.positions[symbol].lastPrice = market.price;
+        }
+
+        account.trades = [...(account.trades || []), ...actions
+          .filter(action => action.action !== 'HOLD')
+          .map(action => ({ ...action, timestamp: new Date().toISOString() }))].slice(-100);
+        store.accounts[auth.userId] = account;
+        paperTradingStore.write(store);
+
+        const positionValue = Object.entries(account.positions).reduce(
+          (total, [symbol, position]) => total + position.quantity * (analysis[symbol]?.price || position.lastPrice),
+          0
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          account,
+          analysis,
+          actions,
+          portfolioValue: account.cash + positionValue,
+          profitLoss: account.cash + positionValue - PAPER_STARTING_CASH,
+          isPaperTrading: true,
+          strategy: 'Daily 7/20 simple moving-average crossover with a 0.5% signal threshold; 10% of virtual equity per simulated buy; 0.1% simulated fee.',
+          disclaimer: 'Simulated trading only. This strategy is not predictive financial advice and does not guarantee returns.'
+        }));
+        logRequest('POST', '/api/trading/paper/run', 200);
+      } catch (error) {
+        log('error', 'Paper trading run failed', { error: error.message });
+        const statusCode = error.statusCode || 500;
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error.message }));
+        logRequest('POST', '/api/trading/paper/run', statusCode);
+      } finally {
+        paperRunsInProgress.delete(auth.userId);
       }
       return;
     }
@@ -879,4 +1520,10 @@ if (require.main === module) {
   startServer(process.env.PORT || 3000);
 }
 
-module.exports = { createHandler, startServer };
+module.exports = {
+  analyzeCryptoCandles,
+  createHandler,
+  decryptExchangeCredentials,
+  encryptExchangeCredentials,
+  startServer
+};
