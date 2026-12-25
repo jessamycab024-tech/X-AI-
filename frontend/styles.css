@@ -112,6 +112,46 @@ button:disabled {
   opacity: 0.55;
 }
 
+.paper-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.paper-auto-label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.paper-auto-label input {
+  width: auto;
+  margin: 0;
+}
+
+.paper-table-wrap {
+  overflow-x: auto;
+}
+
+input[type="password"] {
+  font-family: monospace;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  text-align: left;
+}
+
+th,
+td {
+  padding: 0.65rem;
+  border-bottom: 1px solid #334155;
+  white-space: nowrap;
+}
+
 #model-status {
   padding: 0.65rem 0.8rem;
   border-radius: 8px;

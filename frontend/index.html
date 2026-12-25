@@ -52,6 +52,71 @@
         </form>
       </section>
 
+      <section class="panel" id="paper-trading-panel">
+        <h2>Crypto paper trading</h2>
+        <p>This feature uses public Binance daily candles for BTC/USDT and ETH/USDT, then records simulated orders only. No exchange account is connected, and no real orders are placed. A simple moving-average rule can lose money and does not predict profits.</p>
+        <div class="paper-controls">
+          <button type="button" id="paper-run">Analyze markets and simulate trades</button>
+          <label class="paper-auto-label">
+            <input id="paper-auto" type="checkbox" />
+            Auto-run this simulation every 5 minutes while this tab is visible
+          </label>
+        </div>
+        <p id="paper-status" role="status" aria-live="polite">Sign in to create your private virtual portfolio.</p>
+        <div id="paper-summary"></div>
+        <div class="paper-table-wrap">
+          <table>
+            <thead>
+              <tr><th>Market</th><th>Signal</th><th>Price (USDT)</th><th>7-day SMA</th><th>20-day SMA</th><th>24h change</th></tr>
+            </thead>
+            <tbody id="paper-markets"></tbody>
+          </table>
+        </div>
+        <h3>Recent simulated trades</h3>
+        <ul id="paper-trades"></ul>
+      </section>
+
+      <section class="panel" id="exchange-panel">
+        <h2>Exchange connections (read-only)</h2>
+        <p>Connect an exchange API key with read-only permissions. Do not enable trading or withdrawals. Credentials are encrypted on this server and are not sent to the AI model. Use this feature only over HTTPS.</p>
+        <form id="exchange-connect-form">
+          <label for="exchange-id">Supported exchange</label>
+          <select id="exchange-id" required>
+            <option value="">Loading exchange list…</option>
+          </select>
+          <label for="exchange-api-key">API key</label>
+          <input id="exchange-api-key" type="password" autocomplete="off" required />
+          <label for="exchange-secret">API secret</label>
+          <input id="exchange-secret" type="password" autocomplete="new-password" required />
+          <label for="exchange-password">Passphrase (if required)</label>
+          <input id="exchange-password" type="password" autocomplete="new-password" />
+          <label for="exchange-uid">Account UID (if required)</label>
+          <input id="exchange-uid" type="password" autocomplete="off" />
+          <button type="submit" id="exchange-connect-button">Connect read-only account</button>
+        </form>
+        <p id="exchange-status" role="status" aria-live="polite"></p>
+        <ul id="exchange-connections"></ul>
+        <div id="exchange-balance"></div>
+        <h3>AI market-candle analysis</h3>
+        <p>Only public candle data is sent to the configured AI provider. Account balances and API credentials are not included. The AI returns educational commentary, not orders or guaranteed predictions.</p>
+        <form id="exchange-analysis-form">
+          <label for="analysis-exchange">Connected exchange</label>
+          <select id="analysis-exchange" required>
+            <option value="">Connect an exchange first</option>
+          </select>
+          <label for="analysis-symbol">Spot market symbol</label>
+          <input id="analysis-symbol" placeholder="BTC/USDT" required />
+          <label for="analysis-timeframe">Candle timeframe</label>
+          <select id="analysis-timeframe">
+            <option value="1h">1 hour</option>
+            <option value="4h">4 hours</option>
+            <option value="1d" selected>1 day</option>
+          </select>
+          <button type="submit" id="analysis-submit">Analyze candles</button>
+        </form>
+        <div id="exchange-analysis-result" aria-live="polite"></div>
+      </section>
+
       <section class="panel">
         <h2>Projects</h2>
         <ul id="projects-list"></ul>

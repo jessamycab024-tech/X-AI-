@@ -7,6 +7,13 @@ _site/
 .jekyll-cache/
 .jekyll-metadata
 
+# Local runtime data and secrets
+node_modules/
+.env
+.env.*
+!.env.example
+/data/
+
 # Additional Ruby/bundler ignore for when you run: bundle install
 /vendor
 
